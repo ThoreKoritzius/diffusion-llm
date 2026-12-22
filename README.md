@@ -55,7 +55,7 @@ recipes and runbooks are linked.
 | **Qwen2.5-Coder-0.5B, AR and diffusion** | `Qwen/Qwen2.5-Coder-0.5B` | AR SFT, and the same base adapted to masked diffusion (attention patched to bidirectional, causal→bidirectional annealing) | AR 0.645 semantic; the adapted diffusion model only 0.191: bidirectional pretraining matters more than size ([experiment](experiments/2026-07-05_qwen-ar-diffusion/README.md)) |
 | **DFlash and EAGLE-3 drafters** for Qwen2.5-0.5B | trained with [Speculators](https://github.com/vllm-project/speculators) on 30,000 prompts answered by Qwen itself | 5 epochs, 14 min each; DFlash = 3-layer block-diffusion drafter (16-token blocks) | 2.0× (DFlash) and 1.5× (EAGLE-3) faster, same answers ([session 2](experiments/2026-10-14_gpu-session-2/README.md#drafters)) |
 
-We also added vLLM support for the Ettin decoders ([`vllm_plugin/`](vllm_plugin/), submitted upstream as
+We also added vLLM support for the Ettin decoders ([`vllm_plugin/`](vllm_plugin/), upstreamed to vLLM via
 [vllm#61276](https://github.com/vllm-project/vllm/pull/61276)) so the AR baseline runs on its best engine.
 
 ### The ModernBERT model in numbers
@@ -114,6 +114,14 @@ and the path from Mac audits to the H100 runs:
 [DFlash on edits](experiments/2026-11-21_dflash-mlx/README.md) →
 [A100 benchmark](experiments/2026-11-22_h100-bench/README.md) →
 [vLLM router, H100](experiments/2026-11-23_generalization/README.md).
+
+**Try the vLLM `copyflash` plugin (no vLLM fork required):**
+
+```bash
+pip install -e ./experiments/2026-11-23_generalization/copyflash_plugin
+vllm serve Qwen/Qwen3-8B --dtype bfloat16 \
+  --speculative-config '{"method":"copyflash","model":"z-lab/Qwen3-8B-DFlash-b16","num_speculative_tokens":63,"speculator_options":{"dflash_k":15,"router_min":8,"max_n":24}}'
+```
 
 ## Repository layout
 
@@ -266,6 +274,8 @@ torch model not loaded with `attn_implementation="eager"`.
 
 ## Local Quickstart
 
+*(Want to try the SQL diffusion model without training locally? Use the hosted playground at [diffusion.lethonium.com](https://diffusion.lethonium.com/).)*
+
 ### 1. Install dependencies
 
 ```bash
@@ -295,6 +305,19 @@ Both old (roberta) and new (ModernBERT) checkpoints load via the Auto classes.
 
 The public playground runs on CPU behind a queue (web + worker + Redis). Docker and compose setup, runtime limits,
 the public API, CLI options and CPU tuning: [docs/deployment.md](docs/deployment.md).
+
+## Citation
+
+If you find these experiments, benchmarks, or the vLLM `copyflash` plugin useful, please cite:
+
+```bibtex
+@misc{koritzius2026diffusionllm,
+  author       = {Koritzius, Thore},
+  title        = {Diffusion-LLM: Masked Diffusion Language Models and Lossless Block-Diffusion Speculative Decoding},
+  year         = {2026},
+  howpublished = {\url{https://github.com/ThoreKoritzius/diffusion-llm}}
+}
+```
 
 ## License
 
