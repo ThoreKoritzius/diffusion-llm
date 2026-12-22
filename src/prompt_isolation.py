@@ -39,7 +39,10 @@ def isolate_prompt(model):
             return global_mask, sliding_mask
         L = global_mask.shape[-1]
         pos = torch.arange(L, device=global_mask.device)
-        lens = torch.as_tensor(lens, device=global_mask.device).reshape(-1, 1)  # [B or 1, 1]
+        if isinstance(lens, torch.Tensor):
+            lens = lens.to(device=global_mask.device).reshape(-1, 1)
+        else:
+            lens = torch.as_tensor(lens, device=global_mask.device).reshape(-1, 1)  # [B or 1, 1]
         is_prompt = pos[None, :] < lens                                          # [B, L]
         blocked = is_prompt[:, :, None] & ~is_prompt[:, None, :]                 # query in prompt, key after it
         neg = torch.finfo(global_mask.dtype).min

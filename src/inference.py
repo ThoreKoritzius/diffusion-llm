@@ -169,7 +169,7 @@ PROMPT_BUDGET_RATIO = 0.35
 EFFECTIVE_LEN_MULTIPLE = 64
 MIN_EFFECTIVE_MAX_LEN = 64
 DEFAULT_WARMUP_SEQUENCE_LENGTHS = "64,256"
-ONNX_EXPORT_VERSION = "v2"
+ONNX_EXPORT_VERSION = "v3"
 ONNX_QUANTIZE_INT8 = env_bool("ONNX_QUANTIZE_INT8", True)
 ONNX_GRAPH_OPT_LEVEL = os.environ.get("ONNX_GRAPH_OPT_LEVEL", "all").strip().lower()
 ONNX_INTRA_OP_THREADS = env_int("ONNX_INTRA_OP_THREADS", env_int("TORCH_NUM_THREADS", 0))
@@ -1596,27 +1596,23 @@ def load_onnx_masked_lm(model_dir: str, tokenizer, max_len: int) -> OnnxMaskedLM
         return opts
 
     providers = ["CPUExecutionProvider"] if "CPUExecutionProvider" in ort.get_available_providers() else None
-    if not os.path.exists(optimized_path):
-        opt_sess_opts = _make_opts()
-        opt_sess_opts.graph_optimization_level = onnx_graph_optimization_level()
-        opt_sess_opts.optimized_model_filepath = optimized_path
-        _tmp_sess = ort.InferenceSession(raw_path, sess_options=opt_sess_opts, providers=providers)
-        del _tmp_sess
-        gc.collect()
 
     quantized = False
     model_path = optimized_path
     if ONNX_QUANTIZE_INT8:
         if not os.path.exists(int8_path):
             try:
+                import onnx as _onnx
                 from onnxruntime.quantization import QuantType, quantize_dynamic
                 tmp_q = f"{int8_path}.{os.getpid()}.tmp"
                 print(f"[INFO] Quantizing ONNX MatMul weights to INT8 (QUInt8): {int8_path}", flush=True)
+                # Quantize from raw standard-opset ONNX (not ORT-fused custom-domain graph) so shape inference succeeds.
                 quantize_dynamic(
-                    model_input=optimized_path,
+                    model_input=raw_path,
                     model_output=tmp_q,
                     weight_type=QuantType.QUInt8,
                     op_types_to_quantize=["MatMul"],
+                    extra_options={"DefaultTensorType": _onnx.TensorProto.FLOAT},
                 )
                 os.replace(tmp_q, int8_path)
             except Exception as exc:
@@ -1626,7 +1622,20 @@ def load_onnx_masked_lm(model_dir: str, tokenizer, max_len: int) -> OnnxMaskedLM
             quantized = True
 
     sess_options = _make_opts()
-    sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    if quantized:
+        # Let ORT apply graph optimizations in memory on the quantized graph
+        sess_options.graph_optimization_level = onnx_graph_optimization_level()
+    else:
+        if not os.path.exists(optimized_path):
+            opt_sess_opts = _make_opts()
+            opt_sess_opts.graph_optimization_level = onnx_graph_optimization_level()
+            opt_sess_opts.optimized_model_filepath = optimized_path
+            _tmp_sess = ort.InferenceSession(raw_path, sess_options=opt_sess_opts, providers=providers)
+            del _tmp_sess
+            gc.collect()
+        model_path = optimized_path
+        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+
     session = ort.InferenceSession(model_path, sess_options=sess_options, providers=providers)
     output_name = session.get_outputs()[0].name
     print(f"[INFO] ONNX Runtime session ready ({'INT8' if quantized else 'FP32'}, isolated={isolated}): {model_path}", flush=True)
