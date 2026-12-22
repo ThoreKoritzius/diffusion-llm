@@ -63,6 +63,7 @@ const queueChip = document.getElementById('queueChip');
 const exportGifBtn = document.getElementById('exportGifBtn');
 const gifDownloadLink = document.getElementById('gifDownloadLink');
 const liveTokenPre = document.getElementById('liveTokenPre');
+const confWarnBanner = document.getElementById('confWarnBanner');
 const promptInput = document.getElementById('prompt');
 const contextInput = document.getElementById('context');
 const sqlLenInput = document.getElementById('sql_len');
@@ -352,7 +353,45 @@ function stopTransports() {
   }
 }
 
+function clearLowConfidenceBanner() {
+  if (!confWarnBanner) return;
+  confWarnBanner.hidden = true;
+  confWarnBanner.textContent = '';
+}
+
+function updateLowConfidenceBanner(payload) {
+  if (!confWarnBanner) return;
+  const stats = (payload && Array.isArray(payload.step_stats) && payload.step_stats.length)
+    ? payload.step_stats
+    : (lastChartData && Array.isArray(lastChartData.stats) ? lastChartData.stats : []);
+  let gate = null;
+  let mean = null;
+  if (stats.length) {
+    const last = stats[stats.length - 1];
+    if (Number.isFinite(Number(last.min_p))) gate = Number(last.min_p);
+    if (Number.isFinite(Number(last.mean_p))) mean = Number(last.mean_p);
+  } else if (historySnapshots.length) {
+    const lastSnap = historySnapshots[historySnapshots.length - 1];
+    if (Number.isFinite(Number(lastSnap.min_p))) gate = Number(lastSnap.min_p);
+    if (Number.isFinite(Number(lastSnap.mean_p))) mean = Number(lastSnap.mean_p);
+  }
+  const used = Number(payload && payload.steps_used);
+  const cap = Number(payload && payload.max_steps_cap);
+  const hitCap = Number.isFinite(used) && Number.isFinite(cap) && cap > 0 && used >= cap;
+  if (gate !== null && (gate < 0.70 || (hitCap && gate < 0.85))) {
+    const gPct = Math.round(gate * 100);
+    const mPart = mean !== null ? `, mean ${Math.round(mean * 100)}%` : '';
+    const capPart = hitCap ? ' and hit the step cap without early-stop' : '';
+    confWarnBanner.textContent =
+      `Low confidence (gate ${gPct}%${mPart})${capPart} — this compact SQL diffusion model is uncertain on this query, so verify the SQL before use.`;
+    confWarnBanner.hidden = false;
+  } else {
+    clearLowConfidenceBanner();
+  }
+}
+
 function resetRunState() {
+  clearLowConfidenceBanner();
   stopTransports();
   if (playbackTimer) {
     clearInterval(playbackTimer);
@@ -1956,6 +1995,7 @@ function finishRun(payload) {
   }
 
   updateEfficiencyReadout();
+  updateLowConfidenceBanner(payload);
   setUiState(UI_MODES.IDLE);
 }
 
@@ -2697,4 +2737,30 @@ renderImmediate('Ready for generation. Submit a prompt to start.');
   document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeAll(); });
   window.addEventListener('scroll', () => { if (pinned) closeAll(); }, true);
   window.addEventListener('resize', () => { if (pinned) closeAll(); });
+})();
+
+(function initPresets() {
+  const strip = document.getElementById('presetStrip');
+  if (!strip || !promptInput || !contextInput) return;
+  const chips = Array.from(strip.querySelectorAll('.preset-chip'));
+  const syncActive = () => {
+    const pNow = promptInput.value.trim();
+    const cNow = contextInput.value.trim();
+    chips.forEach((btn) => {
+      const match = (btn.dataset.prompt || '').trim() === pNow && (btn.dataset.context || '').trim() === cNow;
+      btn.classList.toggle('active', match);
+    });
+  };
+  chips.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      promptInput.value = btn.dataset.prompt || '';
+      contextInput.value = btn.dataset.context || '';
+      promptInput.dispatchEvent(new Event('input', { bubbles: true }));
+      contextInput.dispatchEvent(new Event('input', { bubbles: true }));
+      clearLowConfidenceBanner();
+      syncActive();
+    });
+  });
+  promptInput.addEventListener('input', syncActive);
+  contextInput.addEventListener('input', syncActive);
 })();

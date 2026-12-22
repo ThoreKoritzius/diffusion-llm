@@ -117,6 +117,55 @@
       color: var(--color-accent);
     }
 
+    .preset-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+
+    .preset-chip {
+      appearance: none;
+      padding: 4px 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      font-family: var(--sans);
+      color: var(--color-muted);
+      background: var(--color-surface-soft);
+      border: 1px solid var(--color-border);
+      cursor: pointer;
+      transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+    }
+
+    .preset-chip:hover {
+      border-color: var(--color-accent);
+      color: var(--color-accent);
+      background: #ffffff;
+    }
+
+    .preset-chip.active {
+      border-color: var(--color-accent);
+      color: var(--color-accent-strong);
+      background: rgba(31, 111, 235, 0.08);
+    }
+
+    .conf-warn-banner {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      font-size: 12.5px;
+      line-height: 1.35;
+      color: #7c4a03;
+      background: #fffbeb;
+      border: 1px solid #f59e0b;
+      border-left: 3px solid #d97706;
+    }
+
+    .conf-warn-banner[hidden] {
+      display: none;
+    }
+
     .seg-tabs {
       display: inline-flex;
       gap: 2px;
@@ -1770,6 +1819,8 @@
             </div>
           </div>
 
+          <div class="conf-warn-banner" id="confWarnBanner" role="status" hidden></div>
+
           <div class="timeline" id="timeline" data-state="idle" data-has-conf="0" data-has-stop="0" data-has-grid="0"
             data-has-drafts="0" data-view="curves">
             <div class="timeline-head">
@@ -1859,6 +1910,16 @@
                   <label class="field-label" for="prompt">Prompt</label>
                   <span class="char-count" id="promptCount"></span>
                 </div>
+                {% if presets %}
+                <div class="preset-strip" id="presetStrip" role="group" aria-label="Example SQL prompts">
+                  {% for p in presets %}
+                  <button type="button" class="preset-chip{% if loop.first %} active{% endif %}"
+                    data-preset-id="{{ p.id }}"
+                    data-prompt="{{ p.prompt }}"
+                    data-context="{{ p.context }}">{{ p.label }}</button>
+                  {% endfor %}
+                </div>
+                {% endif %}
                 <textarea name="prompt" id="prompt" maxlength="{{ max_prompt_chars }}"
                   placeholder="e.g. What is the highest car price for each model?">{{ prompt_prefill }}</textarea>
               </div>
@@ -1978,7 +2039,7 @@
         </div>
         <div class="info-card">
           <strong>Model</strong>
-          <div>Backbone: <strong>ModernBERT-base</strong> with a masked-LM head, fine-tuned LLaDA-style (continuous
+          <div>Backbone: <strong>{{ model_display_name }}</strong> with a masked-LM head, fine-tuned LLaDA-style (continuous
             mask ratio, 1/t-weighted ELBO) on the <strong>gretelai/synthetic_text_to_sql</strong> dataset with
             on-the-fly augmentation (spaced / mixed-case identifiers, colloquial prompts) for robustness.</div>
           <div>Input is your question (<strong>Prompt</strong>) plus the schema DDL (<strong>Context</strong>); output
@@ -2014,7 +2075,7 @@
       <p>This playground turns a natural-language question plus a table schema into SQL. Instead of writing left to
         right, it starts from a fully-masked SQL window and <strong>denoises in parallel</strong> over a few steps —
         you can watch the query resolve token by token.</p>
-      <p>Backbone: <strong>ModernBERT-base</strong>, trained LLaDA-style on synthetic text-to-SQL. Research preview
+      <p>Backbone: <strong>{{ model_display_name }}</strong>, trained LLaDA-style on synthetic text-to-SQL. Research preview
         running on <strong>CPU</strong> — <a href="https://github.com/ThoreKoritzius/diffusion-llm" target="_blank" rel="noopener noreferrer">code &amp; H100 benchmarks on GitHub ↗</a>.</p>
       <p>Model size: <strong>{{ model_param_count_display }}</strong> parameters.</p>
       <div class="modal-actions">

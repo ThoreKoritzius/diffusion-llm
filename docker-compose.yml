@@ -3,6 +3,7 @@ services:
     image: redis:7-alpine
     container_name: diffusion-llm-redis
     restart: unless-stopped
+    command: [ "redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru" ]
     healthcheck:
       test: [ "CMD", "redis-cli", "ping" ]
       interval: 5s
@@ -36,6 +37,7 @@ services:
       - INFERENCE_DTYPE=${INFERENCE_DTYPE:-fp32}
       - ONNX_CACHE_DIR=${ONNX_CACHE_DIR:-/app/onnx_cache}
       - ONNX_OPSET=${ONNX_OPSET:-17}
+      - ONNX_QUANTIZE_INT8=${ONNX_QUANTIZE_INT8:-true}
       - ONNX_GRAPH_OPT_LEVEL=${ONNX_GRAPH_OPT_LEVEL:-all}
       - ONNX_INTRA_OP_THREADS=${ONNX_INTRA_OP_THREADS:-3}
       - ONNX_INTER_OP_THREADS=${ONNX_INTER_OP_THREADS:-1}
@@ -46,7 +48,8 @@ services:
       - REQUEST_TIMEOUT_SECONDS=${REQUEST_TIMEOUT_SECONDS:-60}
       - MAX_PROMPT_CHARS=${MAX_PROMPT_CHARS:-1000}
       - MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-8000}
-      - MAX_STEPS=${MAX_STEPS:-64}
+      - DEFAULT_STEPS=${DEFAULT_STEPS:-16}
+      - MAX_STEPS=${MAX_STEPS:-32}
       - MAX_MAX_LEN=${MAX_MAX_LEN:-512}
       - MAX_SQL_LEN=${MAX_SQL_LEN:-256}
       - RUN_TTL_SECONDS=${RUN_TTL_SECONDS:-900}
@@ -59,11 +62,16 @@ services:
       - FIRST_FRAME_FALLBACK_SECONDS=${FIRST_FRAME_FALLBACK_SECONDS:-8}
       - RESULT_CACHE_ENABLED=${RESULT_CACHE_ENABLED:-true}
       - RESULT_CACHE_TTL_SECONDS=${RESULT_CACHE_TTL_SECONDS:-86400}
-      - RESULT_CACHE_VERSION=${RESULT_CACHE_VERSION:-v3}
+      - RESULT_CACHE_VERSION=${RESULT_CACHE_VERSION:-v4}
     volumes:
       - ${MODEL_DIR:-/opt/diffusion/model}:/models/model:ro
       - onnx_cache:/app/onnx_cache
     restart: unless-stopped
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7860/healthz', timeout=3)" ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     mem_limit: ${WEB_MEM_LIMIT:-2g}
     cpus: ${WEB_CPUS:-1.0}
 
@@ -84,6 +92,7 @@ services:
       - INFERENCE_DTYPE=${INFERENCE_DTYPE:-fp32}
       - ONNX_CACHE_DIR=${ONNX_CACHE_DIR:-/app/onnx_cache}
       - ONNX_OPSET=${ONNX_OPSET:-17}
+      - ONNX_QUANTIZE_INT8=${ONNX_QUANTIZE_INT8:-true}
       - ONNX_GRAPH_OPT_LEVEL=${ONNX_GRAPH_OPT_LEVEL:-all}
       - ONNX_INTRA_OP_THREADS=${ONNX_INTRA_OP_THREADS:-3}
       - ONNX_INTER_OP_THREADS=${ONNX_INTER_OP_THREADS:-1}
@@ -91,7 +100,13 @@ services:
       - ALLOW_FAKE_REDIS=${ALLOW_FAKE_REDIS:-false}
       - PRELOAD_MODEL=${PRELOAD_MODEL:-true}
       - PRELOAD_WARMUP_FORWARD=${PRELOAD_WARMUP_FORWARD:-true}
+      - PREWARM_PRESETS=${PREWARM_PRESETS:-true}
       - WARMUP_SEQUENCE_LENGTHS=${WARMUP_SEQUENCE_LENGTHS:-64,256}
+      - DEFAULT_STEPS=${DEFAULT_STEPS:-16}
+      - MAX_STEPS=${MAX_STEPS:-32}
+      - RESULT_CACHE_ENABLED=${RESULT_CACHE_ENABLED:-true}
+      - RESULT_CACHE_TTL_SECONDS=${RESULT_CACHE_TTL_SECONDS:-86400}
+      - RESULT_CACHE_VERSION=${RESULT_CACHE_VERSION:-v4}
       - MAX_CONCURRENT_RUNS=${MAX_CONCURRENT_RUNS:-1}
       - REQUEST_TIMEOUT_SECONDS=${REQUEST_TIMEOUT_SECONDS:-60}
       - RUN_TTL_SECONDS=${RUN_TTL_SECONDS:-900}

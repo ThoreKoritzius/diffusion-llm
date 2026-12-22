@@ -27,6 +27,7 @@ import traceback
 import re
 import hashlib
 import gc
+import types
 from typing import List, Dict, Optional
 from werkzeug.utils import secure_filename
 
@@ -158,19 +159,55 @@ ETA_FALLBACK_SECONDS = max(5.0, env_float("ETA_FALLBACK_SECONDS", min(30, max(10
 FIRST_FRAME_FALLBACK_SECONDS = max(1.0, env_float("FIRST_FRAME_FALLBACK_SECONDS", 8.0))
 RESULT_CACHE_ENABLED = env_bool("RESULT_CACHE_ENABLED", True)
 RESULT_CACHE_TTL_SECONDS = max(60, env_int("RESULT_CACHE_TTL_SECONDS", 86400))
-# v3: snapshots carry stats_delta + content_end for live heat-trace animation
-RESULT_CACHE_VERSION = os.environ.get("RESULT_CACHE_VERSION", "v3")
+# v4: normalized whitespace cache keys + Ettin/INT8 deployment
+RESULT_CACHE_VERSION = os.environ.get("RESULT_CACHE_VERSION", "v4")
+DEFAULT_STEPS = max(1, min(env_int("DEFAULT_STEPS", 16), MAX_STEPS))
+PREWARM_PRESETS = env_bool("PREWARM_PRESETS", True)
 CHARS_PER_TOKEN_EST = 3.0
 STRUCTURE_TOKEN_RESERVE = 32
 PROMPT_BUDGET_RATIO = 0.35
 EFFECTIVE_LEN_MULTIPLE = 64
 MIN_EFFECTIVE_MAX_LEN = 64
 DEFAULT_WARMUP_SEQUENCE_LENGTHS = "64,256"
-ONNX_EXPORT_VERSION = "v1"
+ONNX_EXPORT_VERSION = "v2"
+ONNX_QUANTIZE_INT8 = env_bool("ONNX_QUANTIZE_INT8", True)
 ONNX_GRAPH_OPT_LEVEL = os.environ.get("ONNX_GRAPH_OPT_LEVEL", "all").strip().lower()
 ONNX_INTRA_OP_THREADS = env_int("ONNX_INTRA_OP_THREADS", env_int("TORCH_NUM_THREADS", 0))
 ONNX_INTER_OP_THREADS = env_int("ONNX_INTER_OP_THREADS", 1)
 ONNX_EXECUTION_MODE = os.environ.get("ONNX_EXECUTION_MODE", "sequential").strip().lower()
+
+PLAYGROUND_PRESETS = [
+    {
+        "id": "max-group",
+        "label": "Max per group",
+        "prompt": "What is the highest car price for each model?",
+        "context": "CREATE TABLE cars (id INT, make VARCHAR(50), model VARCHAR(50), year INT, price DECIMAL(10,2));",
+    },
+    {
+        "id": "join-filter",
+        "label": "JOIN + Filter",
+        "prompt": "List customer names and order totals for orders placed in 2024.",
+        "context": "CREATE TABLE customers (id INT, name VARCHAR(80), country VARCHAR(40)); CREATE TABLE orders (id INT, customer_id INT, order_date DATE, total DECIMAL(10,2));",
+    },
+    {
+        "id": "having",
+        "label": "GROUP BY + HAVING",
+        "prompt": "Which departments have an average salary above 90000?",
+        "context": "CREATE TABLE employees (id INT, name VARCHAR(80), department VARCHAR(50), salary INT);",
+    },
+    {
+        "id": "top-k",
+        "label": "Top-K Order",
+        "prompt": "Show the top 5 most expensive products in the Electronics category.",
+        "context": "CREATE TABLE products (id INT, name VARCHAR(80), category VARCHAR(50), price DECIMAL(10,2));",
+    },
+    {
+        "id": "subquery",
+        "label": "Above Average",
+        "prompt": "Find all employees who earn more than the company average salary.",
+        "context": "CREATE TABLE employees (id INT, name VARCHAR(80), department VARCHAR(50), salary INT);",
+    },
+]
 
 # -------------------------
 # Flask app & template
@@ -203,6 +240,41 @@ REDIS_CLIENT = None
 QUEUE_KEY = "diffusion:queue"
 ACTIVE_SET_KEY = "diffusion:active"
 METRICS_KEY = "diffusion:metrics"
+WORKER_HEARTBEAT_KEY = "diffusion:worker:heartbeat"
+WORKER_HEARTBEAT_TTL = 30
+
+
+def touch_worker_heartbeat() -> None:
+    try:
+        get_redis().set(WORKER_HEARTBEAT_KEY, str(int(now_ts())), ex=WORKER_HEARTBEAT_TTL)
+    except Exception:
+        pass
+
+
+def worker_is_alive() -> bool:
+    if STANDALONE_MODE:
+        return True
+    try:
+        return bool(get_redis().exists(WORKER_HEARTBEAT_KEY))
+    except Exception:
+        return False
+
+
+def infer_model_display_name(model_dir: str) -> str:
+    base = os.path.basename(os.path.abspath(model_dir or "")).lower()
+    isolated = checkpoint_is_prompt_isolated(model_dir)
+    if "ettin400" in base or "ettin-400" in base:
+        name = "Ettin-400M encoder"
+    elif "ettin150" in base or "ettin-150" in base or "ettin" in base:
+        name = "Ettin-150M encoder"
+    else:
+        name = "ModernBERT-base"
+    tags = []
+    if isolated:
+        tags.append("prompt-isolated")
+    if "distill" in base:
+        tags.append("step-distilled")
+    return f"{name} ({', '.join(tags)})" if tags else name
 
 
 def run_key(run_id: str) -> str:
@@ -499,14 +571,18 @@ def redis_get_snapshot_delta(run_id: str, after_idx: int) -> tuple[int, List[Dic
     return total, out
 
 
+def _norm_cache_text(s: str) -> str:
+    return re.sub(r"\s+", " ", str(s or "").strip())
+
+
 def cache_signature_payload(payload: Dict) -> Dict:
     engine = payload.get("engine", "diffusion")
     return {
         # only the Qwen engines add a key, so existing diffusion cache entries keep their hashes
         **({"engine": engine} if engine != "diffusion" else {}),
         "version": RESULT_CACHE_VERSION,
-        "prompt": payload.get("prompt", ""),
-        "context": payload.get("context", ""),
+        "prompt": _norm_cache_text(payload.get("prompt", "")),
+        "context": _norm_cache_text(payload.get("context", "")),
         "model_dir": payload.get("model_dir", ""),
         "steps": int(payload.get("steps", 0)),
         "max_len": int(payload.get("max_len", 0)),
@@ -1115,7 +1191,9 @@ def process_run(run_id: str) -> None:
 def worker_loop():
     preload_worker_model()
     r = get_redis()
+    touch_worker_heartbeat()
     while True:
+        touch_worker_heartbeat()
         if active_worker_count() >= MAX_CONCURRENT_RUNS:
             time.sleep(0.5)
             continue
@@ -1301,26 +1379,35 @@ class MaskedLMOutput:
 class OnnxMaskedLMRunner:
     backend_label = "onnxruntime"
 
-    def __init__(self, session, output_name: str):
+    def __init__(self, session, output_name: str, prompt_isolated: bool = False, quantized: bool = False):
         self.session = session
         self.output_name = output_name
         self.device = torch.device("cpu")
+        self.prompt_isolated = bool(prompt_isolated)
+        self.config = types.SimpleNamespace(prompt_isolation=self.prompt_isolated)
+        self._prompt_len = 0
+        self.backend_label = "onnxruntime-int8" if quantized else "onnxruntime"
 
     def __call__(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> MaskedLMOutput:
         ort_inputs = {
             "input_ids": input_ids.detach().cpu().numpy().astype(np.int64, copy=False),
             "attention_mask": attention_mask.detach().cpu().numpy().astype(np.int64, copy=False),
         }
+        if self.prompt_isolated:
+            ort_inputs["prompt_len"] = np.array([int(self._prompt_len)], dtype=np.int64)
         logits = self.session.run([self.output_name], ort_inputs)[0]
         return MaskedLMOutput(torch.from_numpy(logits))
 
 
 class MaskedLMExportWrapper(torch.nn.Module):
-    def __init__(self, model):
+    def __init__(self, model, prompt_isolated: bool = False):
         super().__init__()
         self.model = model
+        self.prompt_isolated = bool(prompt_isolated)
 
-    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, prompt_len: torch.Tensor | None = None) -> torch.Tensor:
+        if self.prompt_isolated and prompt_len is not None:
+            set_prompt_len(self.model, prompt_len)
         return self.model(input_ids=input_ids, attention_mask=attention_mask).logits
 
 
@@ -1413,13 +1500,15 @@ def model_cache_fingerprint(model_dir: str) -> str:
     return h.hexdigest()[:16]
 
 
-def onnx_cache_paths(model_dir: str) -> tuple[str, str]:
+def onnx_cache_paths(model_dir: str) -> tuple[str, str, str]:
     safe_name = re.sub(r"[^a-zA-Z0-9_.-]+", "_", os.path.basename(os.path.abspath(model_dir)) or "model")
     fingerprint = model_cache_fingerprint(model_dir)
-    base = f"{safe_name}-{fingerprint}-opset{ONNX_OPSET}"
+    iso_tag = "-iso" if checkpoint_is_prompt_isolated(model_dir) else ""
+    base = f"{safe_name}-{fingerprint}{iso_tag}-opset{ONNX_OPSET}"
     return (
         os.path.join(ONNX_CACHE_DIR, f"{base}.onnx"),
         os.path.join(ONNX_CACHE_DIR, f"{base}.optimized.onnx"),
+        os.path.join(ONNX_CACHE_DIR, f"{base}.optimized.int8.onnx"),
     )
 
 
@@ -1428,10 +1517,11 @@ def export_onnx_model(model_dir: str, tokenizer, raw_path: str, max_len: int) ->
         return
     os.makedirs(os.path.dirname(raw_path), exist_ok=True)
     tmp_path = f"{raw_path}.{os.getpid()}.tmp"
-    print(f"[INFO] Exporting ONNX model to {raw_path}", flush=True)
+    isolated = checkpoint_is_prompt_isolated(model_dir)
+    print(f"[INFO] Exporting ONNX model (prompt_isolated={isolated}) to {raw_path}", flush=True)
 
     model = load_torch_masked_lm(model_dir, device=torch.device("cpu"), dtype=torch.float32)
-    wrapper = MaskedLMExportWrapper(model).eval()
+    wrapper = MaskedLMExportWrapper(model, prompt_isolated=isolated).eval()
 
     export_len = clamp_int(env_int("ONNX_EXPORT_SEQUENCE_LENGTH", min(max_len, 256)), 8, max_len)
     mask_id = tokenizer.mask_token_id
@@ -1446,23 +1536,38 @@ def export_onnx_model(model_dir: str, tokenizer, raw_path: str, max_len: int) ->
     input_ids = torch.tensor([ids], dtype=torch.long)
     attention_mask = torch.tensor([attn], dtype=torch.long)
 
-    export_kwargs = {
-        "input_names": ["input_ids", "attention_mask"],
-        "output_names": ["logits"],
-        "dynamic_axes": {
-            "input_ids": {0: "batch", 1: "sequence"},
-            "attention_mask": {0: "batch", 1: "sequence"},
-            "logits": {0: "batch", 1: "sequence"},
-        },
-        "opset_version": ONNX_OPSET,
-        "do_constant_folding": True,
-    }
+    if isolated:
+        sample_inputs = (input_ids, attention_mask, torch.tensor([min(16, export_len - 1)], dtype=torch.long))
+        export_kwargs = {
+            "input_names": ["input_ids", "attention_mask", "prompt_len"],
+            "output_names": ["logits"],
+            "dynamic_axes": {
+                "input_ids": {0: "batch", 1: "sequence"},
+                "attention_mask": {0: "batch", 1: "sequence"},
+                "logits": {0: "batch", 1: "sequence"},
+            },
+            "opset_version": ONNX_OPSET,
+            "do_constant_folding": True,
+        }
+    else:
+        sample_inputs = (input_ids, attention_mask)
+        export_kwargs = {
+            "input_names": ["input_ids", "attention_mask"],
+            "output_names": ["logits"],
+            "dynamic_axes": {
+                "input_ids": {0: "batch", 1: "sequence"},
+                "attention_mask": {0: "batch", 1: "sequence"},
+                "logits": {0: "batch", 1: "sequence"},
+            },
+            "opset_version": ONNX_OPSET,
+            "do_constant_folding": True,
+        }
     try:
         with torch.inference_mode():
-            torch.onnx.export(wrapper, (input_ids, attention_mask), tmp_path, dynamo=False, **export_kwargs)
+            torch.onnx.export(wrapper, sample_inputs, tmp_path, dynamo=False, **export_kwargs)
     except TypeError:
         with torch.inference_mode():
-            torch.onnx.export(wrapper, (input_ids, attention_mask), tmp_path, **export_kwargs)
+            torch.onnx.export(wrapper, sample_inputs, tmp_path, **export_kwargs)
     os.replace(tmp_path, raw_path)
     del wrapper
     del model
@@ -1473,33 +1578,59 @@ def export_onnx_model(model_dir: str, tokenizer, raw_path: str, max_len: int) ->
 def load_onnx_masked_lm(model_dir: str, tokenizer, max_len: int) -> OnnxMaskedLMRunner:
     if ort is None:
         raise RuntimeError("onnxruntime is not installed.")
-    raw_path, optimized_path = onnx_cache_paths(model_dir)
+    isolated = checkpoint_is_prompt_isolated(model_dir)
+    raw_path, optimized_path, int8_path = onnx_cache_paths(model_dir)
     export_onnx_model(model_dir, tokenizer, raw_path, max_len)
 
-    sess_options = ort.SessionOptions()
-    if ONNX_INTRA_OP_THREADS > 0:
-        sess_options.intra_op_num_threads = ONNX_INTRA_OP_THREADS
-    if ONNX_INTER_OP_THREADS > 0:
-        sess_options.inter_op_num_threads = ONNX_INTER_OP_THREADS
-    sess_options.execution_mode = (
-        ort.ExecutionMode.ORT_PARALLEL if ONNX_EXECUTION_MODE == "parallel" else ort.ExecutionMode.ORT_SEQUENTIAL
-    )
-    sess_options.enable_mem_pattern = True
-    sess_options.enable_cpu_mem_arena = True
-
-    model_path = raw_path
-    if os.path.exists(optimized_path):
-        model_path = optimized_path
-        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    else:
-        sess_options.graph_optimization_level = onnx_graph_optimization_level()
-        sess_options.optimized_model_filepath = optimized_path
+    def _make_opts():
+        opts = ort.SessionOptions()
+        if ONNX_INTRA_OP_THREADS > 0:
+            opts.intra_op_num_threads = ONNX_INTRA_OP_THREADS
+        if ONNX_INTER_OP_THREADS > 0:
+            opts.inter_op_num_threads = ONNX_INTER_OP_THREADS
+        opts.execution_mode = (
+            ort.ExecutionMode.ORT_PARALLEL if ONNX_EXECUTION_MODE == "parallel" else ort.ExecutionMode.ORT_SEQUENTIAL
+        )
+        opts.enable_mem_pattern = True
+        opts.enable_cpu_mem_arena = True
+        return opts
 
     providers = ["CPUExecutionProvider"] if "CPUExecutionProvider" in ort.get_available_providers() else None
+    if not os.path.exists(optimized_path):
+        opt_sess_opts = _make_opts()
+        opt_sess_opts.graph_optimization_level = onnx_graph_optimization_level()
+        opt_sess_opts.optimized_model_filepath = optimized_path
+        _tmp_sess = ort.InferenceSession(raw_path, sess_options=opt_sess_opts, providers=providers)
+        del _tmp_sess
+        gc.collect()
+
+    quantized = False
+    model_path = optimized_path
+    if ONNX_QUANTIZE_INT8:
+        if not os.path.exists(int8_path):
+            try:
+                from onnxruntime.quantization import QuantType, quantize_dynamic
+                tmp_q = f"{int8_path}.{os.getpid()}.tmp"
+                print(f"[INFO] Quantizing ONNX MatMul weights to INT8 (QUInt8): {int8_path}", flush=True)
+                quantize_dynamic(
+                    model_input=optimized_path,
+                    model_output=tmp_q,
+                    weight_type=QuantType.QUInt8,
+                    op_types_to_quantize=["MatMul"],
+                )
+                os.replace(tmp_q, int8_path)
+            except Exception as exc:
+                print(f"[WARN] ONNX INT8 quantization failed, falling back to FP32 ONNX: {exc}", flush=True)
+        if os.path.exists(int8_path):
+            model_path = int8_path
+            quantized = True
+
+    sess_options = _make_opts()
+    sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
     session = ort.InferenceSession(model_path, sess_options=sess_options, providers=providers)
     output_name = session.get_outputs()[0].name
-    print(f"[INFO] ONNX Runtime session ready: {model_path}", flush=True)
-    return OnnxMaskedLMRunner(session, output_name)
+    print(f"[INFO] ONNX Runtime session ready ({'INT8' if quantized else 'FP32'}, isolated={isolated}): {model_path}", flush=True)
+    return OnnxMaskedLMRunner(session, output_name, prompt_isolated=isolated, quantized=quantized)
 
 
 def load_model_and_tokenizer(model_dir: str, max_len: int = 512):
@@ -1513,17 +1644,13 @@ def load_model_and_tokenizer(model_dir: str, max_len: int = 512):
 
     tokenizer = load_tokenizer(model_dir, max_len)
     backend = INFERENCE_BACKEND
-    if backend in {"onnx", "auto"} and checkpoint_is_prompt_isolated(model_dir):
-        # The ONNX export would bake in one fixed prompt length; isolated checkpoints run on PyTorch for now.
-        print("[WARN] prompt-isolated checkpoint: ONNX backend not supported yet, using PyTorch", flush=True)
-        backend = "torch"
     if backend in {"onnx", "auto"}:
         try:
             model = load_onnx_masked_lm(model_dir, tokenizer, max_len)
             MODEL_CACHE.update({
                 "dir": model_dir,
                 "backend_request": INFERENCE_BACKEND,
-                "backend": "onnxruntime",
+                "backend": model.backend_label,
                 "tokenizer": tokenizer,
                 "model": model,
             })
@@ -1571,8 +1698,59 @@ def warmup_model_forward(tokenizer, model) -> None:
         attn = [1, 1, 1] + [0] * max(0, length - 3)
         input_ids = torch.tensor([ids], dtype=torch.long, device=device)
         attention_mask = torch.tensor([attn], dtype=torch.long, device=device)
+        if getattr(getattr(model, "config", None), "prompt_isolation", False):
+            set_prompt_len(model, 1)
         with torch.inference_mode():
             _ = model(input_ids=input_ids, attention_mask=attention_mask).logits[:, 1, :].argmax(dim=-1)
+
+
+def prewarm_preset_cache() -> None:
+    if not (PREWARM_PRESETS and RESULT_CACHE_ENABLED):
+        return
+    warmed = 0
+    for preset in PLAYGROUND_PRESETS:
+        payload = {
+            "prompt": preset["prompt"],
+            "context": preset["context"],
+            "model_dir": DEFAULT_MODEL_DIR,
+            "steps": DEFAULT_STEPS,
+            "max_len": min(512, MAX_MAX_LEN),
+            "sql_len": max(1, min(128, MAX_SQL_LEN)),
+            "top_k": 1,
+            "top_p": 1.0,
+            "early_stop": 1,
+            "engine": "diffusion",
+        }
+        if read_result_cache(payload) is not None:
+            continue
+        try:
+            res = run_denoising_generation_callback(
+                prompt_text=payload["prompt"],
+                context_text=payload["context"],
+                model_dir=payload["model_dir"],
+                n_steps=payload["steps"],
+                max_len=payload["max_len"],
+                top_k=payload["top_k"],
+                top_p=payload["top_p"],
+                sql_len_request=payload["sql_len"],
+                animate=True,
+                deterministic_seed=DEFAULT_SEED,
+                confidence_stop=CONFIDENCE_STOP,
+            )
+            final_sql = strip_final_masks(res.get("sql_only", ""))
+            extra = {
+                "steps_used": res.get("steps_used"),
+                "max_steps_cap": res.get("max_steps_cap"),
+                "confidence_threshold": res.get("confidence_threshold"),
+                "step_stats": res.get("step_stats"),
+                "window_tokens": res.get("window_tokens"),
+            }
+            write_result_cache(payload, final_sql, res.get("display", ""), res.get("snapshots", []), extra=extra)
+            warmed += 1
+        except Exception as exc:
+            print(f"[WARN] Prewarm preset {preset['id']} failed: {exc}", flush=True)
+    if warmed:
+        print(f"[INFO] Prewarmed {warmed}/{len(PLAYGROUND_PRESETS)} preset cache entries", flush=True)
 
 
 def preload_worker_model() -> None:
@@ -1582,6 +1760,8 @@ def preload_worker_model() -> None:
         print(f"[INFO] Preloading {INFERENCE_BACKEND} model/tokenizer from {DEFAULT_MODEL_DIR}", flush=True)
         tokenizer, model = load_model_and_tokenizer(DEFAULT_MODEL_DIR, MAX_MAX_LEN)
         warmup_model_forward(tokenizer, model)
+        touch_worker_heartbeat()
+        prewarm_preset_cache()
         print(f"[INFO] Model/tokenizer preload complete ({model_backend_label(model)})", flush=True)
     except Exception as exc:
         print(f"[WARN] Model/tokenizer preload failed: {exc}", flush=True)
@@ -1969,10 +2149,13 @@ def healthz():
     except Exception:
         redis_ok = False
     demand = adaptive_start_profile() if redis_ok else {}
+    w_alive = worker_is_alive() if redis_ok else False
     return jsonify({
         "ok": redis_ok,
         "redis_ok": redis_ok,
+        "worker_alive": w_alive,
         "standalone_mode": STANDALONE_MODE,
+        "model_display_name": infer_model_display_name(DEFAULT_MODEL_DIR),
         "rate_limit_storage": RATELIMIT_STORAGE_URI,
         "adaptive_rate_limits": ADAPTIVE_RATE_LIMITS,
         "result_cache_enabled": RESULT_CACHE_ENABLED,
@@ -1983,6 +2166,7 @@ def healthz():
         "inference_backend_loaded": MODEL_CACHE.get("backend"),
         "onnxruntime_available": ort is not None,
         "onnxruntime_version": getattr(ort, "__version__", None) if ort else None,
+        "onnx_quantize_int8": ONNX_QUANTIZE_INT8,
         "onnx_cache_dir": ONNX_CACHE_DIR,
         "onnx_opset": ONNX_OPSET,
         "onnx_graph_optimization_level": ONNX_GRAPH_OPT_LEVEL,
@@ -1994,6 +2178,7 @@ def healthz():
         "request_timeout_seconds": REQUEST_TIMEOUT_SECONDS,
         "avg_run_seconds": int(math.ceil(average_run_duration_seconds())) if redis_ok else None,
         "avg_first_frame_seconds": int(math.ceil(average_first_frame_seconds())) if redis_ok else None,
+        "default_steps": DEFAULT_STEPS,
         "max_steps": MAX_STEPS,
         "max_max_len": MAX_MAX_LEN,
         "max_sql_len": MAX_SQL_LEN,
@@ -2003,10 +2188,10 @@ def healthz():
 
 @app.route("/")
 def index():
-    default_prompt = "What is the highest car price for each model?"
-    default_context = "CREATE TABLE cars (id INT, make VARCHAR(50), model VARCHAR(50), year INT, price DECIMAL(10,2));"
+    default_prompt = PLAYGROUND_PRESETS[0]["prompt"]
+    default_context = PLAYGROUND_PRESETS[0]["context"]
     model_info = get_model_info(DEFAULT_MODEL_DIR)
-    effective_dtype = resolve_model_dtype(get_inference_device())[1]
+    effective_dtype = "int8 (dynamic)" if (INFERENCE_BACKEND == "onnx" and ONNX_QUANTIZE_INT8) else resolve_model_dtype(get_inference_device())[1]
     static_js_path = os.path.join(os.path.dirname(__file__), "static", "inference.js")
     try:
         static_version = str(int(os.path.getmtime(static_js_path)))
@@ -2016,10 +2201,12 @@ def index():
         "inference.html",
         prompt_prefill=args.prompt or default_prompt,
         context_prefill=args.context or default_context,
+        presets=PLAYGROUND_PRESETS,
+        model_display_name=infer_model_display_name(DEFAULT_MODEL_DIR),
         model_dir=DEFAULT_MODEL_DIR or "",
         max_model_len=MAX_MAX_LEN,
         max_steps=MAX_STEPS,
-        default_steps=min(24, MAX_STEPS),
+        default_steps=DEFAULT_STEPS,
         max_sql_len=MAX_SQL_LEN,
         default_sql_len=max(1, min(128, MAX_SQL_LEN)),
         max_prompt_chars=MAX_PROMPT_CHARS,
@@ -2049,7 +2236,7 @@ def start_run():
     gif_size_text = form.get("gif_size", "").strip()
     early_stop = form.get("early_stop", "1").strip().lower() not in ("0", "false", "off", "no", "")
     try:
-        steps = int(form.get("steps", "24"))
+        steps = int(form.get("steps", str(DEFAULT_STEPS)))
         max_len = int(form.get("max_len", "512"))
         sql_len = int(form.get("sql_len", "128"))
         top_k = int(form.get("top_k", "1"))
