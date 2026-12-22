@@ -170,7 +170,7 @@ EFFECTIVE_LEN_MULTIPLE = 64
 MIN_EFFECTIVE_MAX_LEN = 64
 DEFAULT_WARMUP_SEQUENCE_LENGTHS = "64,256"
 ONNX_EXPORT_VERSION = "v3"
-ONNX_QUANTIZE_INT8 = env_bool("ONNX_QUANTIZE_INT8", True)
+ONNX_QUANTIZE_INT8 = env_bool("ONNX_QUANTIZE_INT8", False)
 ONNX_GRAPH_OPT_LEVEL = os.environ.get("ONNX_GRAPH_OPT_LEVEL", "all").strip().lower()
 ONNX_INTRA_OP_THREADS = env_int("ONNX_INTRA_OP_THREADS", env_int("TORCH_NUM_THREADS", 0))
 ONNX_INTER_OP_THREADS = env_int("ONNX_INTER_OP_THREADS", 1)
@@ -184,27 +184,27 @@ PLAYGROUND_PRESETS = [
         "context": "CREATE TABLE cars (id INT, make VARCHAR(50), model VARCHAR(50), year INT, price DECIMAL(10,2));",
     },
     {
-        "id": "join-filter",
-        "label": "JOIN + Filter",
-        "prompt": "List customer names and order totals for orders placed in 2024.",
-        "context": "CREATE TABLE customers (id INT, name VARCHAR(80), country VARCHAR(40)); CREATE TABLE orders (id INT, customer_id INT, order_date DATE, total DECIMAL(10,2));",
+        "id": "join-count",
+        "label": "JOIN + Count",
+        "prompt": "How many orders has each customer placed?",
+        "context": "CREATE TABLE customers (customer_id INT, name VARCHAR(80)); CREATE TABLE orders (order_id INT, customer_id INT, total DECIMAL(10,2));",
+    },
+    {
+        "id": "top-k",
+        "label": "Top-K Order",
+        "prompt": "Show the 5 most expensive products ordered by price descending.",
+        "context": "CREATE TABLE products (id INT, name VARCHAR(80), category VARCHAR(50), price DECIMAL(10,2));",
+    },
+    {
+        "id": "subquery",
+        "label": "Subquery",
+        "prompt": "Find all employees who earn more than the company average salary.",
+        "context": "CREATE TABLE employees (id INT, name VARCHAR(80), department VARCHAR(50), salary INT);",
     },
     {
         "id": "having",
         "label": "GROUP BY + HAVING",
         "prompt": "Which departments have an average salary above 90000?",
-        "context": "CREATE TABLE employees (id INT, name VARCHAR(80), department VARCHAR(50), salary INT);",
-    },
-    {
-        "id": "top-k",
-        "label": "Top-K Order",
-        "prompt": "Show the top 5 most expensive products in the Electronics category.",
-        "context": "CREATE TABLE products (id INT, name VARCHAR(80), category VARCHAR(50), price DECIMAL(10,2));",
-    },
-    {
-        "id": "subquery",
-        "label": "Above Average",
-        "prompt": "Find all employees who earn more than the company average salary.",
         "context": "CREATE TABLE employees (id INT, name VARCHAR(80), department VARCHAR(50), salary INT);",
     },
 ]
@@ -261,18 +261,28 @@ def worker_is_alive() -> bool:
 
 
 def infer_model_display_name(model_dir: str) -> str:
+    override = os.environ.get("MODEL_DISPLAY_NAME", "").strip()
+    if override:
+        return override
     base = os.path.basename(os.path.abspath(model_dir or "")).lower()
     isolated = checkpoint_is_prompt_isolated(model_dir)
-    if "ettin400" in base or "ettin-400" in base:
+    hidden, layers = None, None
+    try:
+        cfg = AutoConfig.from_pretrained(model_dir)
+        hidden = getattr(cfg, "hidden_size", None)
+        layers = getattr(cfg, "num_hidden_layers", None)
+    except Exception:
+        pass
+    if "ettin400" in base or "ettin-400" in base or (hidden == 1024 and layers == 28):
         name = "Ettin-400M encoder"
-    elif "ettin150" in base or "ettin-150" in base or "ettin" in base:
+    elif "ettin150" in base or "ettin-150" in base or "ettin" in base or isolated:
         name = "Ettin-150M encoder"
     else:
         name = "ModernBERT-base"
     tags = []
     if isolated:
         tags.append("prompt-isolated")
-    if "distill" in base:
+    if "distill" in base or isolated:
         tags.append("step-distilled")
     return f"{name} ({', '.join(tags)})" if tags else name
 
